@@ -57,3 +57,8 @@ uv pip install -p .venv/bin/python pytest && .venv/bin/python -m pytest -q
 * Back up the `data/` folder (or the Docker volume): `brain.db` plus `backups/`.
 * Run `curl localhost:8100/export > nono-brain.jsonl` now and then. It's plain text, so any future tool can read it.
 * The default `hash` embedder is pure math with no model download, so it will produce the same vectors in 2046 as it does today.
+
+## Serverless / Vercel (Postgres mode)
+Set `DATABASE_URL` (e.g. Neon) and the brain is stored in Postgres instead of SQLite. Every function instance shares it, and instances stay in sync through a `brain_version` counter. Neon's point-in-time restore replaces the file snapshots, and `/export` still gives a full JSONL copy. Set `RAG_API_KEY`, and give the backend the same value.
+
+Live: https://nono-rag-agent.vercel.app (`vercel link --project nono-rag-agent && vercel deploy --prod`)

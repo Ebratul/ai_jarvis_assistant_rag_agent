@@ -46,6 +46,7 @@ def build_graph(
     topics: bool = True,
     years: bool = True,
 ) -> dict[str, Any]:
+    store.refresh()
     key = (store.version, limit, year_from, year_to, categories, round(similarity, 3), k, topics, years)
     if key in _cache:
         return _cache[key]

@@ -26,8 +26,12 @@ store: MemoryStore | None = None
 
 
 def get_store() -> MemoryStore:
+    """Lazily open the brain (serverless platforms may not run ASGI lifespan events)."""
+    global store
     if store is None:
-        raise HTTPException(503, "memory store not ready")
+        store = MemoryStore(settings.db_path, build_embedder(), settings.database_url)
+        log.info("Brain loaded: %d memories (%s, %s)", store.count(), store.embedder.name,
+                 "postgres" if store.pg else settings.db_path)
     return store
 
 
@@ -43,12 +47,12 @@ async def _backup_loop() -> None:
 @contextlib.asynccontextmanager
 async def lifespan(_: FastAPI):
     global store
-    store = MemoryStore(settings.db_path, build_embedder())
-    log.info("Brain loaded: %d memories (%s) at %s", store.count(), store.embedder.name, settings.db_path)
-    task = asyncio.create_task(_backup_loop())
+    s = get_store()
+    task = asyncio.create_task(_backup_loop()) if not s.pg else None
     yield
-    task.cancel()
-    store.close()
+    if task:
+        task.cancel()
+    s.close()
     store = None
 
 
@@ -95,7 +99,8 @@ class SearchIn(BaseModel):
 @app.get("/health")
 async def health() -> dict[str, Any]:
     s = get_store()
-    return {"ok": True, "service": "nono-rag", "version": __version__, "memories": s.count(), "embedder": s.embedder.name}
+    return {"ok": True, "service": "nono-rag", "version": __version__, "memories": s.count(),
+            "embedder": s.embedder.name, "storage": "postgres" if s.pg else "sqlite"}
 
 
 @app.post("/memories", dependencies=[Depends(auth)])
@@ -197,6 +202,8 @@ async def import_memories(request: Request) -> dict[str, int]:
 
 @app.post("/admin/backup", dependencies=[Depends(auth)])
 async def backup_now() -> dict[str, str]:
+    if get_store().pg:
+        raise HTTPException(400, "Postgres brain: backups are handled by Neon (point-in-time restore); use /export")
     path = run_backup(get_store(), settings.backup_dir, settings.backup_keep)
     return {"backup": str(path)}
 

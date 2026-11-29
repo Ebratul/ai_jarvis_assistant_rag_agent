@@ -52,6 +52,34 @@ CREATE TRIGGER IF NOT EXISTS mem_au AFTER UPDATE ON memories BEGIN
   INSERT INTO memories_fts(rowid, text, response, topics) VALUES (new.rowid, new.text, new.response, new.topics);
 END;
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS brain_version (id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+INSERT INTO brain_version(id, v) VALUES (1, 0) ON CONFLICT(id) DO NOTHING;
+"""
+
+PG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memories (
+    id          TEXT PRIMARY KEY,
+    text        TEXT NOT NULL,
+    response    TEXT,
+    kind        TEXT NOT NULL DEFAULT 'instruction',
+    category    TEXT NOT NULL DEFAULT 'general',
+    topics      TEXT NOT NULL DEFAULT '[]',
+    entities    TEXT NOT NULL DEFAULT '[]',
+    tools       TEXT NOT NULL DEFAULT '[]',
+    source      TEXT NOT NULL DEFAULT 'text',
+    model       TEXT,
+    lang        TEXT,
+    importance  DOUBLE PRECISION NOT NULL DEFAULT 0.5,
+    pinned      INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    embedding   BYTEA,
+    embed_model TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_mem_created ON memories(created_at);
+CREATE INDEX IF NOT EXISTS idx_mem_category ON memories(category);
+CREATE TABLE IF NOT EXISTS brain_version (id INTEGER PRIMARY KEY, v BIGINT NOT NULL);
+INSERT INTO brain_version(id, v) VALUES (1, 0) ON CONFLICT(id) DO NOTHING;
 """
 
 PUBLIC_FIELDS = (
@@ -71,19 +99,44 @@ def detect_lang(text: str) -> str:
 
 
 class MemoryStore:
-    def __init__(self, path: Path, embedder: Embedder):
-        path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, path: Path, embedder: Embedder, database_url: str = ""):
         self.path = path
         self.embedder = embedder
         self._lock = threading.RLock()
-        self._db = sqlite3.connect(path, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
-        self._db.executescript(SCHEMA)
-        self.version = 0  # bumped on every write; used for graph caching
+        self.pg = bool(database_url)
+        if self.pg:  # Postgres (Neon) — used on serverless hosts where files don't persist
+            from .pgcompat import PgConnection
+
+            self._db = PgConnection(database_url)
+            self._db.executescript(PG_SCHEMA)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._db = sqlite3.connect(path, check_same_thread=False)
+            self._db.row_factory = sqlite3.Row
+            self._db.executescript(SCHEMA)
+        self.version = -1  # brain_version counter shared by all instances; used for caching
         self._ids: list[str] = []
         self._matrix = np.zeros((0, embedder.dim), dtype=np.float32)
-        self._reembed_mismatched()
-        self._load_matrix()
+        if self._reembed_mismatched():
+            self._bump()
+        self.refresh()
+
+    # ------------------------------------------------------------------ sync
+    def _remote_version(self) -> int:
+        return int(self._db.execute("SELECT v FROM brain_version WHERE id=1").fetchone()[0])
+
+    def _bump(self) -> None:
+        self._db.execute("UPDATE brain_version SET v = v + 1 WHERE id=1")
+        self._db.commit()
+        self.version = self._remote_version()
+
+    def refresh(self) -> None:
+        """Reload the vector matrix if another instance (or process) changed the brain."""
+        with self._lock:
+            v = self._remote_version()
+            if v != self.version:
+                self._load_matrix()
+                self.version = v
 
     # ------------------------------------------------------------------ internals
     def _row(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -163,9 +216,12 @@ class MemoryStore:
                 ),
             )
             self._db.commit()
+            in_sync = self._remote_version() == self.version
             self._ids.append(mid)
             self._matrix = np.vstack([self._matrix, vec[None, :]])
-            self.version += 1
+            self._bump()
+            if not in_sync:
+                self.version = -1
         return self.get(mid)  # type: ignore[return-value]
 
     def update(self, memory_id: str, **fields: Any) -> dict[str, Any] | None:
@@ -196,7 +252,10 @@ class MemoryStore:
                 if memory_id in self._ids:
                     self._matrix[self._ids.index(memory_id)] = vec
             self._db.commit()
-            self.version += 1
+            in_sync = self._remote_version() == self.version
+            self._bump()
+            if not in_sync:
+                self.version = -1
         return self.get(memory_id)
 
     def delete(self, memory_id: str) -> bool:
@@ -207,7 +266,10 @@ class MemoryStore:
                 idx = self._ids.index(memory_id)
                 self._ids.pop(idx)
                 self._matrix = np.delete(self._matrix, idx, axis=0)
-            self.version += 1
+            in_sync = self._remote_version() == self.version
+            self._bump()
+            if not in_sync:
+                self.version = -1
             return bool(cur.rowcount)
 
     def import_many(self, items: Iterable[dict[str, Any]]) -> int:
@@ -282,6 +344,13 @@ class MemoryStore:
 
     def _keyword_ids(self, q: str, limit: int) -> list[str]:
         q = q.strip()
+        if self.pg:
+            like = f"%{q}%"
+            rows = self._db.execute(
+                "SELECT id FROM memories WHERE text ILIKE ? OR response ILIKE ? ORDER BY created_at DESC LIMIT ?",
+                (like, like, limit),
+            ).fetchall()
+            return [r[0] for r in rows]
         if len(q) >= 3:
             phrase = '"' + q.replace('"', '""') + '"'
             try:
@@ -303,6 +372,7 @@ class MemoryStore:
 
     def search(self, query: str, k: int = 6, min_score: float = 0.12, category: str | None = None) -> list[dict[str, Any]]:
         """Hybrid search: cosine similarity + keyword hit bonus + light recency/importance prior."""
+        self.refresh()
         if not query.strip() or not self._ids:
             return []
         qv = self.embedder.embed([query])[0]
@@ -327,6 +397,7 @@ class MemoryStore:
         return results
 
     def related(self, memory_id: str, k: int = 6) -> list[dict[str, Any]]:
+        self.refresh()
         if memory_id not in self._ids:
             return []
         with self._lock:
@@ -395,6 +466,8 @@ class MemoryStore:
             yield self._row(row)
 
     def backup_to(self, target: Path) -> None:
+        if self.pg:
+            raise RuntimeError("Postgres brain: use Neon point-in-time restore or /export for backups")
         target.parent.mkdir(parents=True, exist_ok=True)
         dest = sqlite3.connect(target)
         with self._lock:

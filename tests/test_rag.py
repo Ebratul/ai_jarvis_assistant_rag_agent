@@ -1,4 +1,7 @@
 import json
+import os
+
+import pytest
 
 from fastapi.testclient import TestClient
 
@@ -55,4 +58,21 @@ def test_full_memory_lifecycle():
         assert c.delete(f"/memories/{b['id']}").json()["deleted"]
         assert c.post("/import", content="\n".join(json.dumps(e) for e in exported)).json()["imported"] == 1
         assert c.get("/stats").json()["total"] == 4
-        assert c.post("/admin/backup").json()["backup"].endswith(".db")
+        if os.getenv("DATABASE_URL"):
+            assert c.post("/admin/backup").status_code == 400  # Neon handles backups
+        else:
+            assert c.post("/admin/backup").json()["backup"].endswith(".db")
+
+
+@pytest.mark.skipif(not os.getenv("DATABASE_URL"), reason="needs Postgres")
+def test_two_serverless_instances_stay_in_sync(tmp_path):
+    from nono_rag.embeddings import HashEmbedder
+    from nono_rag.store import MemoryStore
+
+    a = MemoryStore(tmp_path / "a.db", HashEmbedder(), os.environ["DATABASE_URL"])
+    b = MemoryStore(tmp_path / "b.db", HashEmbedder(), os.environ["DATABASE_URL"])
+    m = a.add("Remember the wifi password is purple-elephant")
+    hits = b.search("wifi password")
+    assert hits and hits[0]["memory"]["id"] == m["id"]
+    b.delete(m["id"])
+    assert all(h["memory"]["id"] != m["id"] for h in a.search("wifi password"))
