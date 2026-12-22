@@ -23,6 +23,7 @@ CATEGORIES: dict[str, tuple[str, list[str]]] = {
     "finance": ("#facc15", ["pay", "bill", "money", "budget", "bank", "salary", "invoice", "expense", "টাকা", "বিল", "বেতন", "খরচ"]),
     "learning": ("#c084fc", ["learn", "study", "course", "read", "book", "tutorial", "explain", "পড়", "শিখ", "বই"]),
     "web": ("#fb923c", ["search", "google", "weather", "news", "wikipedia", "look up", "আবহাওয়া", "খবর", "সার্চ"]),
+    "plan": ("#fb7185", []),  # only set explicitly by NONO's plan memory
     "question": ("#e5e7eb", []),
     "general": ("#94a3b8", []),
 }
